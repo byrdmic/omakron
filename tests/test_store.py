@@ -129,6 +129,40 @@ def test_priority_routine_is_claimed_before_older_waiting_runs(tmp_path):
     store.close()
 
 
+def test_side_routines_run_beside_the_main_lane_and_one_at_a_time(tmp_path):
+    store = Store(tmp_path / "side.db", side_routines=["triage", "other-side"])
+    kwargs = {"prompt": "y", "model": "m", "cwd": "/"}
+    coder = store.create_routine(name="Coder", **kwargs)
+    triage = store.create_routine(name="Triage", routine_id="triage", **kwargs)
+    other = store.create_routine(name="Other side", routine_id="other-side", **kwargs)
+    queue = {"trigger": "manual", "idempotency_key": None, "deadline_s": 10}
+    main, _ = store.enqueue_run(coder, **queue)
+    first, _ = store.enqueue_run(triage, **queue)
+    second, _ = store.enqueue_run(other, **queue)
+    assert store.claim_next("main").id == main.id, "the main lane never takes a side run"
+    assert store.claim_next("main") is None
+    assert store.claim_next("side", side=True).id == first.id, "a side run passes the main run"
+    assert store.claim_next("side", side=True) is None, "the side lane runs one at a time"
+    assert [run.id for run in store.active_runs()] == [main.id, first.id]
+    store.finish_run(first.id, status="succeeded", problems=[])
+    assert store.claim_next("side", side=True).id == second.id
+    store.close()
+
+
+def test_a_routine_that_changes_lane_never_overlaps_itself(tmp_path):
+    store = Store(tmp_path / "moved.db")
+    routine = store.create_routine(name="Moved", routine_id="moved", prompt="y", model="m", cwd="/")
+    queue = {"trigger": "manual", "idempotency_key": None, "deadline_s": 10}
+    running, _ = store.enqueue_run(routine, **queue)
+    waiting, _ = store.enqueue_run(routine, **queue)
+    assert store.claim_next("main").id == running.id
+    store.side_routines = ["moved"]
+    assert store.claim_next("side", side=True) is None, "its earlier run is still active"
+    store.finish_run(running.id, status="succeeded", problems=[])
+    assert store.claim_next("side", side=True).id == waiting.id
+    store.close()
+
+
 def test_finish_requires_an_open_run_and_a_terminal_status(store, routine):
     run, _ = store.enqueue_run(routine, trigger="manual", idempotency_key=None, deadline_s=10)
     with pytest.raises(StoreError):

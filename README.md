@@ -130,8 +130,8 @@ Pause from the routine view leaves active work alone and removes queued
 scheduled work. Resume schedules the next future occurrence without catch-up.
 
 The service skips missed occurrences beyond 60 seconds and prevents
-same-routine overlap. One run executes at a time. A run queued behind it waits
-and starts when it ends, oldest first, and that includes a manual run. While a
+same-routine overlap. One run executes at a time in each lane (see side
+routines below). A run queued behind it waits and starts when it ends, oldest first, and that includes a manual run. While a
 routine has a run waiting or running, its later slots are skipped, so each
 routine has at most one run in the queue. A run that waits longer than
 `queue_max_wait_s` in `settings.json` (default 14400 seconds) is skipped.
@@ -145,10 +145,20 @@ is never stopped to make room.
 {"priority_routines": ["<routine-id>"]}
 ```
 
-A client can read and change three settings without a restart: `deadline_s`,
-`queue_max_wait_s`, and `priority_routines`. `service_settings` with no params
-returns all three. Any subset replaces those in `settings.json`, keeps every
-other key there, and returns all three. Runs already queued keep the deadline
+To let a routine run while another is active, list its id under
+`side_routines`. Those routines form a second lane with its own worker. The
+side lane also runs one at a time, and its runs never wait for the main lane.
+Use it for short routines, such as triage, that should not wait behind a long
+one. A routine is in exactly one lane, so it never overlaps itself.
+
+```
+{"side_routines": ["<routine-id>"]}
+```
+
+A client can read and change four settings without a restart: `deadline_s`,
+`queue_max_wait_s`, `priority_routines`, and `side_routines`. `service_settings`
+with no params returns all four. Any subset replaces those in `settings.json`,
+keeps every other key there, and returns all four. Runs already queued keep the deadline
 they were given. A refused or failed change leaves the file and the running
 service as they were.
 
@@ -170,7 +180,7 @@ printf '%s' '{"op":"set_dispatch","params":{"enabled":false}}' | python scripts/
 
 ## Installation and recovery
 
-Omakron 0.3.1 has a preview-first installer and a separate service setup step.
+Omakron 0.4.0 has a preview-first installer and a separate service setup step.
 Read [the installation guide](docs/INSTALL.md) for exact revision installation,
 compatibility checks, private backups, upgrade, rollback, and retained-data uninstall.
 Run `python scripts/manage.py <action>` to preview an action before applying it.
