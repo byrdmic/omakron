@@ -659,17 +659,22 @@ class Store:
         deadline_s: float,
         enqueued_at: str | None = None,
         retry_of: str | None = None,
+        note: str | None = None,
     ) -> tuple[Run, bool]:
         """Queue a run of ``routine`` at its current revision.
 
         Returns ``(run, created)``. A repeated idempotency key returns the
         existing run unchanged, so a double click or a reconnect never makes a
-        second run.
+        second run. A ``note`` is text for this run only: it is kept in the
+        snapshot and added to the prompt at launch.
         """
         if routine.deleted_at is not None:
             raise StoreError(f"routine {routine.id} is deleted")
         now = enqueued_at or utc_now()
         run_id = str(uuid.uuid4())
+        snapshot = routine.snapshot()
+        if note is not None:
+            snapshot["note"] = note
         with self._tx():
             if idempotency_key is not None:
                 existing = self.conn.execute(
@@ -677,7 +682,11 @@ class Store:
                 ).fetchone()
                 if existing is not None:
                     prior = _run(existing)
-                    if (prior.routine_id, prior.retry_of) != (routine.id, retry_of):
+                    if (prior.routine_id, prior.retry_of, prior.routine_snapshot.get("note")) != (
+                        routine.id,
+                        retry_of,
+                        note,
+                    ):
                         raise StoreError("idempotency key belongs to a different request")
                     return prior, False
             self.conn.execute(
@@ -690,7 +699,7 @@ class Store:
                     routine.revision,
                     trigger,
                     idempotency_key,
-                    json.dumps(routine.snapshot(), sort_keys=True),
+                    json.dumps(snapshot, sort_keys=True),
                     QUEUED,
                     now,
                     deadline_s,
@@ -774,11 +783,14 @@ class Store:
             if cur.rowcount != 1:
                 raise StoreError(f"run {run_id} is not claimed")
 
-    def set_snapshot_prompt(self, run_id: str, prompt: str, *, source_sha256: str) -> None:
-        """Record the prompt text actually sent for a claimed run of a skill-folder routine.
+    def set_snapshot_prompt(
+        self, run_id: str, prompt: str, *, source_sha256: str | None = None
+    ) -> None:
+        """Record the prompt text actually sent for a claimed run.
 
-        The snapshot was taken when the run was queued; the file is read again
-        at launch, so the record must say what went to the model.
+        The snapshot was taken when the run was queued. A skill file is read
+        again at launch and a note is added then, so the record must say what
+        went to the model.
         """
         with self._tx():
             row = self.conn.execute(
@@ -788,7 +800,8 @@ class Store:
                 raise StoreError(f"run {run_id} is not claimed")
             snapshot = json.loads(row["routine_snapshot"])
             snapshot["prompt"] = prompt
-            snapshot["source_sha256"] = source_sha256
+            if source_sha256 is not None:
+                snapshot["source_sha256"] = source_sha256
             self.conn.execute(
                 "UPDATE runs SET routine_snapshot = ? WHERE id = ?",
                 (json.dumps(snapshot, sort_keys=True), run_id),

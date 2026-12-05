@@ -196,6 +196,8 @@ def render_log(run: Run, stream: ParsedStream | None, stderr_tail: str | None) -
         facts.append(("Skill file", snapshot["source"]))
         if snapshot.get("source_sha256"):
             facts.append(("Skill file SHA-256", snapshot["source_sha256"]))
+    if snapshot.get("note"):
+        facts.append(("Note", "added to the prompt below"))
     lines += [f"- {label}: {value}" for label, value in facts]
     if run.problems:
         lines += ["", "## Problems", ""] + [f"- {problem}" for problem in run.problems]
