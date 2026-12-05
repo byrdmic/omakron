@@ -181,6 +181,7 @@ class Worker:
                 tools=routine.get("tools", "default"),
                 permission_mode=routine.get("permission_mode", "bypassPermissions"),
                 mcp_config=routine.get("mcp_config"),
+                session_id=run.id,
             )
         except ValueError as exc:
             self._fail(run, [str(exc)], output_dir=str(out_dir))

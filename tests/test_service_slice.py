@@ -139,6 +139,7 @@ def test_u05_run_now_yields_one_saved_result_outliving_the_client_and_a_restart(
     assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
     assert "--dangerously-skip-permissions" in argv
     assert argv[argv.index("--model") + 1] == DEFAULT_MODEL
+    assert argv[argv.index("--session-id") + 1] == run["id"]
     assert "--system-prompt" not in argv and "--safe-mode" not in argv
     assert seed.PROMPT not in " ".join(argv)
     launches = service.launches()
