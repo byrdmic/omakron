@@ -177,6 +177,29 @@ def test_same_idempotency_key_makes_one_run(service: ServiceHarness):
     assert len(service.launches()) == 1
 
 
+def test_run_now_note_is_added_to_this_run_only(service: ServiceHarness):
+    routine = service.seed_routine()
+    params = {"routine_id": routine["id"], "idempotency_key": "with-note", "note": "Dry run."}
+    queued = service.request("run_now", params)["run"]
+    assert queued["routine_snapshot"]["note"] == "Dry run."
+    with pytest.raises(ServiceError, match="different request"):
+        service.request("run_now", dict(params, note="Something else."))
+    run = service.wait_run(queued["id"])
+    sent = run["routine_snapshot"]["prompt"]
+    assert sent == routine["prompt"] + "\n\n## For this run only\n\nDry run."
+    assert service.launches()[-1]["stdin_bytes"] == len(sent.encode())
+    assert (
+        service.request("get_routine", {"routine_id": routine["id"]})["routine"]["prompt"]
+        == routine["prompt"]
+    ), "a note never changes the routine"
+    plain = service.wait_run(service.run_now()["run"]["id"])
+    assert "note" not in plain["routine_snapshot"]
+    assert plain["routine_snapshot"]["prompt"] == routine["prompt"]
+    for bad in ("", "   ", 5, "x" * 4001):
+        with pytest.raises(ServiceError, match="note"):
+            service.request("run_now", {"routine_id": routine["id"], "note": bad})
+
+
 # ------------------------------------------------------------------------ U08
 
 

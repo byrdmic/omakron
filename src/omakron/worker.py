@@ -44,6 +44,8 @@ log = logging.getLogger("omakron.worker")
 
 NOTIFY_STATUSES = (Outcome.FAILED, Outcome.TIMED_OUT)
 NOTIFY_TIMEOUT_S = 5.0
+# A note from run_now goes after the prompt under this heading.
+NOTE_HEADING = "\n\n## For this run only\n\n"
 
 
 def notify_desktop(title: str, body: str) -> None:
@@ -168,6 +170,7 @@ class Worker:
 
         routine = run.routine_snapshot
         prompt = routine["prompt"]
+        source_sha256 = None
         if routine.get("source"):
             # The skill file is the prompt. Read it now and record what was sent.
             try:
@@ -175,8 +178,11 @@ class Worker:
             except skills.SkillError as exc:
                 self._fail(run, [str(exc)], output_dir=str(out_dir))
                 return
-            prompt = skill.prompt
-            self.store.set_snapshot_prompt(run.id, prompt, source_sha256=skill.sha256)
+            prompt, source_sha256 = skill.prompt, skill.sha256
+        if routine.get("note"):
+            prompt += NOTE_HEADING + routine["note"]
+        if source_sha256 is not None or routine.get("note"):
+            self.store.set_snapshot_prompt(run.id, prompt, source_sha256=source_sha256)
         try:
             argv = claude_argv(
                 routine["model"],

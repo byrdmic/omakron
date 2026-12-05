@@ -64,6 +64,7 @@ log = logging.getLogger("omakron.service")
 DEFAULT_DEADLINE_S = 600.0  # accepted 2026-09-11: ten minutes per run
 MAX_IDEMPOTENCY_KEY_CHARS = 128
 MAX_PROMPT_CHARS = 20_000
+MAX_NOTE_CHARS = 4_000
 MAX_NAME_CHARS = 120
 PLUGIN_DIR = Path(__file__).resolve().parents[2]
 GIT_TIMEOUT_S = 5.0
@@ -581,11 +582,19 @@ class Service(history.HistoryApi):
             not isinstance(key, str) or not key or len(key) > MAX_IDEMPOTENCY_KEY_CHARS
         ):
             raise ApiError("bad_request", "idempotency_key must be a short non-empty string")
+        note = params.get("note")
+        if note is not None and (
+            not isinstance(note, str) or not note.strip() or len(note) > MAX_NOTE_CHARS
+        ):
+            raise ApiError(
+                "bad_request", f"note must be non-empty text of at most {MAX_NOTE_CHARS} characters"
+            )
         run, created = self._store().enqueue_run(
             routine,
             trigger="manual",
             idempotency_key=key,
             deadline_s=self.settings.deadline_s,
+            note=note,
         )
         self.wake.set()
         return {"run": run.to_dict(), "created": created}
