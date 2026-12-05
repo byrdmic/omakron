@@ -46,6 +46,9 @@ def test_argv_carries_the_routine_choices():
     assert argv[argv.index("--mcp-config") + 1] == "/m.json"
     assert "--dangerously-skip-permissions" not in argv
     assert "--mcp-config" not in claude_argv()
+    assert "--session-id" not in claude_argv()
+    resumable = claude_argv(session_id="0b8f3c1e-6a2d-4f5b-9c7e-2d1a4b6c8e90")
+    assert resumable[resumable.index("--session-id") + 1] == "0b8f3c1e-6a2d-4f5b-9c7e-2d1a4b6c8e90"
     with pytest.raises(ValueError, match="permission_mode"):
         claude_argv(permission_mode="yolo")
 

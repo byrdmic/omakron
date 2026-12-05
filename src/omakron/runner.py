@@ -47,7 +47,6 @@ BASE_FLAGS: tuple[str, ...] = (
     "--verbose",
     "--permission-prompts",
     "none",
-    "--no-session-persistence",
     "--disable-slash-commands",
 )
 
@@ -98,6 +97,7 @@ def claude_argv(
     tools: str = DEFAULT_TOOLS,
     permission_mode: str = DEFAULT_PERMISSION_MODE,
     mcp_config: str | None = None,
+    session_id: str | None = None,
     extra: Iterable[str] = (),
 ) -> list[str]:
     """Build the argument list for one non-interactive run.
@@ -105,6 +105,7 @@ def claude_argv(
     ``tools`` is the CLI's ``--tools`` value: ``"default"`` for its full set,
     ``""`` for none, or a comma-separated list. ``bypassPermissions`` also needs
     the CLI's explicit opt-in flag. Prompt text is never part of argv.
+    ``session_id`` names the saved session, so ``claude --resume`` can reopen it.
     """
     if permission_mode not in PERMISSION_MODES:
         raise ValueError(f"permission_mode must be one of {', '.join(PERMISSION_MODES)}")
@@ -114,6 +115,8 @@ def claude_argv(
         argv.append("--dangerously-skip-permissions")
     if mcp_config:
         argv += ["--mcp-config", mcp_config]
+    if session_id:
+        argv += ["--session-id", session_id]
     argv.extend(extra)
     return argv
 
