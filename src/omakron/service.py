@@ -5,7 +5,8 @@ unit in ``packaging/`` would start the same command. On start it opens the
 store, seeds the example routine if the database is empty, marks runs a
 previous instance left open as interrupted (and stops their orphaned
 processes when they can be identified), then serves requests on a user-only
-Unix socket while one worker thread executes runs.
+Unix socket while two worker threads execute runs: one for the main lane, one
+for the side lane of ``side_routines``.
 
 Runs belong to the service, not to a connection: a client may disconnect the
 moment its request is answered and the run continues. Stopping the service
@@ -68,7 +69,9 @@ PLUGIN_DIR = Path(__file__).resolve().parents[2]
 GIT_TIMEOUT_S = 5.0
 
 # The settings a client may change. The others take an edit and a restart.
-EDITABLE_SETTINGS = ("deadline_s", "queue_max_wait_s", "priority_routines")
+EDITABLE_SETTINGS = ("deadline_s", "queue_max_wait_s", "priority_routines", "side_routines")
+# The settings that name routines, which must exist.
+ROUTINE_LISTS = ("priority_routines", "side_routines")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +80,7 @@ class Settings:
     deadline_s: float = DEFAULT_DEADLINE_S
     queue_max_wait_s: float = DEFAULT_QUEUE_MAX_WAIT_S
     priority_routines: tuple[str, ...] = ()
+    side_routines: tuple[str, ...] = ()
     enforce_compatibility: bool = False
 
     @classmethod
@@ -101,14 +105,17 @@ class Settings:
             raise ValueError("claude_executable must be a non-empty string")
         deadline = _positive(obj, "deadline_s", DEFAULT_DEADLINE_S)
         max_wait = _positive(obj, "queue_max_wait_s", DEFAULT_QUEUE_MAX_WAIT_S)
-        priority = obj.get("priority_routines", [])
-        if not isinstance(priority, list) or not all(isinstance(i, str) and i for i in priority):
-            raise ValueError("priority_routines must be a list of routine ids")
+        lists = {}
+        for key in ROUTINE_LISTS:
+            ids = obj.get(key, [])
+            if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
+                raise ValueError(f"{key} must be a list of routine ids")
+            lists[key] = tuple(ids)
         return cls(
             claude_executable=executable,
             deadline_s=deadline,
             queue_max_wait_s=max_wait,
-            priority_routines=tuple(priority),
+            **lists,
             enforce_compatibility=obj.get("enforce_compatibility", False) is True,
         )
 
@@ -153,7 +160,7 @@ class Service(history.HistoryApi):
         self.settings = Settings()
         self.api_store: Store | None = None
         self.listener: socket.socket | None = None
-        self.worker_thread: threading.Thread | None = None
+        self.worker_threads: list[threading.Thread] = []
         self.interrupted_on_start: list[str] = []
         self.scheduler: Scheduler | None = None
         self.lock_file = None
@@ -176,33 +183,39 @@ class Service(history.HistoryApi):
             raise RuntimeError("another Omakron service owns this state directory") from exc
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         max_wait = self.settings.queue_max_wait_s
-        priority = self.settings.priority_routines
         self.api_store = Store(self.state_dir / "omakron.db", max_wait)
         self._bind()
         self._seed()
         self._reconcile()
         known = {routine.id for routine in self.api_store.list_routines()}
-        for routine_id in priority:
-            if routine_id not in known:
-                log.warning("priority_routines names %r, which is not a routine", routine_id)
+        for key in ROUTINE_LISTS:
+            for routine_id in getattr(self.settings, key):
+                if routine_id not in known:
+                    log.warning("%s names %r, which is not a routine", key, routine_id)
         self.scheduler = Scheduler(self.api_store, self.settings.deadline_s)
         db_path = self.state_dir / "omakron.db"
-        worker = Worker(
-            store_factory=lambda: Store(db_path),
-            before_claim=self._apply_queue_settings,
-            config=WorkerConfig(
-                claude_executable=self.settings.claude_executable,
-                runs_dir=self.runs_dir,
-                managed_workdir=self.workdir,
-            ),
-            worker_id=self.worker_id,
-            wake=self.wake,
-            stopping=self.stopping,
+        config = WorkerConfig(
+            claude_executable=self.settings.claude_executable,
+            runs_dir=self.runs_dir,
+            managed_workdir=self.workdir,
         )
-        self.worker_thread = threading.Thread(
-            target=worker.run_forever, name="omakron-worker", daemon=True
-        )
-        self.worker_thread.start()
+        # The main lane and the side lane of side_routines each run one at a time.
+        for side, worker_id, name in (
+            (False, self.worker_id, "omakron-worker"),
+            (True, f"{self.worker_id}-side", "omakron-side-worker"),
+        ):
+            worker = Worker(
+                store_factory=lambda: Store(db_path),
+                before_claim=self._apply_queue_settings,
+                config=config,
+                worker_id=worker_id,
+                wake=self.wake,
+                stopping=self.stopping,
+                side=side,
+            )
+            thread = threading.Thread(target=worker.run_forever, name=name, daemon=True)
+            thread.start()
+            self.worker_threads.append(thread)
         log.info(
             "omakron %s serving on %s as %s (claude=%s)",
             __version__,
@@ -216,6 +229,7 @@ class Service(history.HistoryApi):
         settings = self.settings
         store.queue_max_wait_s = settings.queue_max_wait_s
         store.priority_routines = list(settings.priority_routines)
+        store.side_routines = list(settings.side_routines)
 
     def _seed(self) -> None:
         assert self.api_store is not None
@@ -278,11 +292,12 @@ class Service(history.HistoryApi):
                 self._handle(conn)
 
     def stop(self, grace_s: float = 10.0) -> None:
-        """Stop accepting, interrupt the active run if any, and wait for the worker."""
+        """Stop accepting, interrupt the active runs if any, and wait for the workers."""
         self.stopping.set()
         self.wake.set()
-        if self.worker_thread is not None:
-            self.worker_thread.join(timeout=grace_s)
+        end = time.monotonic() + grace_s
+        for thread in self.worker_threads:
+            thread.join(timeout=max(0.0, end - time.monotonic()))
         if self.listener is not None:
             self.listener.close()
             self.socket_path.unlink(missing_ok=True)
@@ -358,7 +373,7 @@ class Service(history.HistoryApi):
 
     def op_status(self, params: dict[str, Any]) -> dict[str, Any]:
         store = self._store()
-        active = store.active_run()
+        active = store.active_runs()
         return {
             "service": {
                 "version": __version__,
@@ -373,10 +388,12 @@ class Service(history.HistoryApi):
                 "deadline_s": self.settings.deadline_s,
                 "queue_max_wait_s": self.settings.queue_max_wait_s,
                 "priority_routines": list(self.settings.priority_routines),
+                "side_routines": list(self.settings.side_routines),
                 "dispatch_enabled": self.scheduler.enabled if self.scheduler else False,
                 "interrupted_on_start": self.interrupted_on_start,
             },
-            "active_run": None if active is None else active.to_dict(),
+            "active_run": active[0].to_dict() if active else None,
+            "active_runs": [run.to_dict() for run in active],
             "routines": len(store.list_routines()),
         }
 
@@ -388,6 +405,7 @@ class Service(history.HistoryApi):
             "deadline_s": self.settings.deadline_s,
             "queue_max_wait_s": self.settings.queue_max_wait_s,
             "priority_routines": list(self.settings.priority_routines),
+            "side_routines": list(self.settings.side_routines),
         }
 
     def _change_settings(self, params: dict[str, Any]) -> None:
@@ -405,13 +423,14 @@ class Service(history.HistoryApi):
             raise ApiError("bad_request", str(exc)) from exc
         except OSError as exc:
             raise ApiError("io", f"settings.json could not be read: {exc}") from exc
-        if "priority_routines" in params:
-            known = {routine.id for routine in self._store().list_routines()}
-            for routine_id in changed.priority_routines:
+        known = {routine.id for routine in self._store().list_routines()}
+        for key in ROUTINE_LISTS:
+            if key not in params:
+                continue
+            for routine_id in getattr(changed, key):
                 if routine_id not in known:
                     raise ApiError(
-                        "bad_request",
-                        f"priority_routines names {routine_id!r}, which is not a routine",
+                        "bad_request", f"{key} names {routine_id!r}, which is not a routine"
                     )
         try:
             manage.atomic_json(self.config_dir / "settings.json", saved)

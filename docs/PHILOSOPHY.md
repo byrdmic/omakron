@@ -90,7 +90,8 @@ service exists so those guarantees hold.
 
 ## What stays
 
-- One service, one worker, one writer of its own database.
+- One service, one writer of its own database, and one run at a time in each
+  of its two lanes: the main lane, and the side lane of `side_routines`.
 - Every run is claimed in a transaction and carries an immutable revision.
 - Every run has a deadline and an output budget, and both are settings.
 - Cancel and retry are explicit, and retry links to the original run.

@@ -1,6 +1,7 @@
 """The run executor: claim, launch, record, store, in that order.
 
-One worker thread per service. It claims the oldest queued run in a
+Two worker threads per service, one per lane: the main lane and the side
+lane of ``side_routines``. Each claims the oldest queued run of its lane in a
 transaction, runs Claude Code with the routine's prompt on stdin and the
 routine's tools and permission mode under :func:`omakron.runner.supervise`,
 records how the process ended, stores the model's result durably, and only
@@ -79,6 +80,7 @@ class Worker:
         wake: threading.Event,
         stopping: threading.Event,
         before_claim: Callable[[Store], None] = lambda store: None,
+        side: bool = False,
     ):
         self._store_factory = store_factory
         self._store: Store | None = None
@@ -87,6 +89,7 @@ class Worker:
         self.wake = wake
         self.stopping = stopping
         self.before_claim = before_claim
+        self.side = side
 
     # ------------------------------------------------------------------- loop
 
@@ -111,7 +114,7 @@ class Worker:
         # One transaction, so a settings change answered before this claim applies to it.
         with self.store._tx():
             self.before_claim(self.store)
-            run = self.store.claim_next(self.worker_id)
+            run = self.store.claim_next(self.worker_id, side=self.side)
         if run is None:
             return False
         log.info("claimed run %s (%s)", run.id, run.routine_snapshot["name"])

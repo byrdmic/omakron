@@ -45,7 +45,7 @@ def test_bad_queue_max_wait_is_rejected_at_load(tmp_path, value):
 
 # ----------------------------------------------------------- service_settings
 
-KEYS = ("deadline_s", "queue_max_wait_s", "priority_routines")
+KEYS = ("deadline_s", "queue_max_wait_s", "priority_routines", "side_routines")
 
 
 def status_settings(svc) -> dict:
@@ -61,7 +61,12 @@ def test_client_reads_and_changes_a_subset_and_every_other_key_is_kept(service):
     path = service.config / "settings.json"
     before = dict(saved(service), enforce_compatibility=False, future_key={"a": [1, "\u00e9"]})
     path.write_text(json.dumps(before), encoding="utf-8")
-    start = {"deadline_s": 600.0, "queue_max_wait_s": 14400.0, "priority_routines": []}
+    start = {
+        "deadline_s": 600.0,
+        "queue_max_wait_s": 14400.0,
+        "priority_routines": [],
+        "side_routines": [],
+    }
     untouched = path.read_bytes()
     assert service.request("service_settings") == start
     assert path.read_bytes() == untouched, "a read writes nothing"
@@ -72,7 +77,7 @@ def test_client_reads_and_changes_a_subset_and_every_other_key_is_kept(service):
 
     change = {"queue_max_wait_s": 60.5, "priority_routines": [seed.ROUTINE_ID]}
     reply = service.request("service_settings", change)
-    assert reply == dict(change, deadline_s=900.0) == status_settings(service)
+    assert reply == dict(start, deadline_s=900.0, **change) == status_settings(service)
     assert saved(service) == dict(before, deadline_s=900, **change)
 
     service.restart()
@@ -107,6 +112,9 @@ def test_a_refused_change_leaves_the_file_and_the_service_alone(service):
         {"priority_routines": [""]},
         {"priority_routines": [seed.ROUTINE_ID, "no-such-routine"]},
         {"priority_routines": [gone["id"]]},
+        {"side_routines": seed.ROUTINE_ID},
+        {"side_routines": [seed.ROUTINE_ID, "no-such-routine"]},
+        {"side_routines": [gone["id"]]},
         {"claude_executable": "/bin/true"},
         {"enforce_compatibility": True},
         {"retention_days": 1},
@@ -147,6 +155,24 @@ def test_a_file_the_service_could_not_start_from_is_not_rewritten(service, text)
 
 
 @pytest.mark.slow
+def test_a_side_routine_runs_while_a_main_run_is_active(service, tmp_path):
+    coder = service.request(
+        "create_routine", {"name": "Coder", "prompt": "Say hello.", "cwd": str(tmp_path)}
+    )["routine"]
+    service.request("service_settings", {"side_routines": [seed.ROUTINE_ID]})
+    service.set_mode("hang")
+    main = service.request("run_now", {"routine_id": coder["id"]})["run"]
+    service.wait_status(main["id"], "running")
+    side = service.run_now()["run"]
+    service.wait_status(side["id"], "running")
+    active = service.request("status")["active_runs"]
+    assert [run["id"] for run in active] == [main["id"], side["id"]]
+    service.request("cancel_run", {"run_id": main["id"]})
+    service.request("cancel_run", {"run_id": side["id"]})
+    service.wait_run(main["id"])
+    service.wait_run(side["id"])
+
+
 def test_priority_applies_to_runs_already_waiting(service, tmp_path):
     other = service.request(
         "create_routine", {"name": "Other", "prompt": "Say hello.", "cwd": str(tmp_path)}

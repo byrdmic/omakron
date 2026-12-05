@@ -268,10 +268,11 @@ class HistoryApi:
                     upcoming.append(
                         dict(item, utc=instant.isoformat(), local=local, day=local[:10])
                     )
-        active = store.active_run()
+        active = store.active_runs()
         return {
             "routines": routines,
-            "active_run": summary(active) if active else None,
+            "active_run": summary(active[0]) if active else None,
+            "active_runs": [summary(run) for run in active],
             "upcoming": sorted(upcoming, key=lambda r: r["utc"])[:100],
             "recent": [summary(run) for run in store.list_runs(limit=30)],
             "dispatch_enabled": self.scheduler.enabled,

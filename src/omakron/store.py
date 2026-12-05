@@ -351,10 +351,12 @@ class Store:
         path: Path | str,
         queue_max_wait_s: float = DEFAULT_QUEUE_MAX_WAIT_S,
         priority_routines: Sequence[str] = (),
+        side_routines: Sequence[str] = (),
     ):
         self.path = Path(path)
         self.queue_max_wait_s = queue_max_wait_s
         self.priority_routines = list(priority_routines)  # routine ids, most important first
+        self.side_routines = list(side_routines)  # routine ids the side worker runs
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
@@ -712,26 +714,39 @@ class Store:
                         (now, json.dumps([reason]), row["id"]),
                     )
 
-    def claim_next(self, worker: str) -> Run | None:
+    def claim_next(self, worker: str, *, side: bool = False) -> Run | None:
         """Claim the next queued run for ``worker`` in one transaction.
 
-        Global concurrency is one: nothing is claimed while another run is
-        claimed or running, and a queued run waits for it. A run that has
-        waited longer than ``queue_max_wait_s`` is marked skipped instead of
-        started late. Runs of ``priority_routines`` go first, in the order
-        the routines are listed. Every other run follows, oldest first.
+        There are two lanes. Runs of ``side_routines`` are the side lane and
+        every other run is the main lane. Each lane runs one at a time: nothing
+        is claimed in a lane while another of its runs is claimed or running,
+        and a queued run waits for it. ``side`` picks the lane. A routine never
+        overlaps itself, even if it moved lanes while a run was active.
+
+        A run that has waited longer than ``queue_max_wait_s`` is marked
+        skipped instead of started late. Runs of ``priority_routines`` go
+        first, in the order the routines are listed. Every other run follows,
+        oldest first.
         """
         now = utc_now()
         with self._tx():
             self.expire_queue(now)
-            active = self.conn.execute(
-                "SELECT 1 FROM runs WHERE status IN (?, ?) LIMIT 1", ACTIVE_STATUSES
-            ).fetchone()
-            if active is not None:
+            side_ids = set(self.side_routines)
+            busy = {
+                row["routine_id"]
+                for row in self.conn.execute(
+                    "SELECT routine_id FROM runs WHERE status IN (?, ?)", ACTIVE_STATUSES
+                )
+            }
+            if any((routine_id in side_ids) == side for routine_id in busy):
                 return None
-            queued = self.conn.execute(
-                "SELECT id, routine_id FROM runs WHERE status = ? ORDER BY rowid", (QUEUED,)
-            ).fetchall()
+            queued = [
+                row
+                for row in self.conn.execute(
+                    "SELECT id, routine_id FROM runs WHERE status = ? ORDER BY rowid", (QUEUED,)
+                )
+                if (row["routine_id"] in side_ids) == side and row["routine_id"] not in busy
+            ]
             ranks = {routine_id: rank for rank, routine_id in enumerate(self.priority_routines)}
             # The sort is stable, so runs of equal rank stay oldest first.
             for row in sorted(queued, key=lambda r: ranks.get(r["routine_id"], len(ranks))):
@@ -880,12 +895,16 @@ class Store:
             ).fetchone()
         return int(row[0])
 
+    def active_runs(self) -> list[Run]:
+        """Every claimed or running run, oldest claim first. At most one per lane."""
+        rows = self.conn.execute(
+            "SELECT * FROM runs WHERE status IN (?, ?) ORDER BY claimed_at", ACTIVE_STATUSES
+        ).fetchall()
+        return [_run(row) for row in rows]
+
     def active_run(self) -> Run | None:
-        row = self.conn.execute(
-            "SELECT * FROM runs WHERE status IN (?, ?) ORDER BY claimed_at LIMIT 1",
-            ACTIVE_STATUSES,
-        ).fetchone()
-        return None if row is None else _run(row)
+        active = self.active_runs()
+        return active[0] if active else None
 
     def reconcile(self, worker: str) -> list[Run]:
         """Mark runs another worker left claimed or running as interrupted.
