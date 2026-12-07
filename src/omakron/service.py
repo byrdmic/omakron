@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from omakron.runner import (
     PERMISSION_MODES,
     proc_start_ticks,
     stop_process_group,
+    write_durably,
 )
 from omakron.schedule import CONVENTION, Schedule
 from omakron.scheduler import Scheduler
@@ -599,6 +601,72 @@ class Service(history.HistoryApi):
         self.wake.set()
         return {"run": run.to_dict(), "created": created}
 
+    def op_record_run(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Record a session a person ran by hand in Claude Code, as a run that has ended.
+
+        The client started Claude Code itself with the routine's prompt, under
+        ``run_id`` as the session id, so ``claude --resume`` reopens it like any
+        other run. Nothing is queued or launched. ``result_text`` is what the
+        session reported, and a repeated request returns the run it made.
+        """
+        routine = self._routine(params)
+        if routine.deleted_at is not None:
+            raise ApiError("not_found", f"routine {routine.id} is deleted")
+        run_id = params.get("run_id")
+        try:
+            # The id names the run's folder, so only a canonical UUID is taken.
+            named = isinstance(run_id, str) and str(uuid.UUID(run_id)) == run_id
+        except ValueError:
+            named = False
+        if not named:
+            raise ApiError("bad_request", "run_id must be the Claude session's id, a UUID")
+        started, ended = _session_times(params)
+        result_text = params.get("result_text")
+        if not isinstance(result_text, str):
+            raise ApiError("bad_request", "result_text must be text")
+        store = self._store()
+        try:
+            prior = store.get_run(run_id)
+        except StoreError:
+            prior = None
+        if prior is not None:
+            if (prior.routine_id, prior.trigger) != (routine.id, "interactive"):
+                raise ApiError("conflict", f"run {run_id} is a different run")
+            return {"run": history.detail(prior, self.runs_dir), "created": False}
+        prompt, source_sha256 = routine.prompt, None
+        if routine.source:
+            # The skill file was the prompt. Read it as a launch would; the session is
+            # over, so a file that is gone now does not lose the record.
+            try:
+                skill = skills.load(routine.source)
+                prompt, source_sha256 = skill.prompt, skill.sha256
+            except skills.SkillError:
+                pass
+        log_dir = history.output_settings(store).get("log_dir")
+        out_dir = (Path(log_dir) if log_dir else self.runs_dir) / run_id
+        try:
+            # The result is stored before the row says succeeded, as for every run.
+            out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            output_sha256 = write_durably(out_dir / "result.md", result_text.encode("utf-8"))
+        except OSError as exc:
+            raise ApiError("conflict", f"output could not be stored: {exc}") from exc
+        try:
+            run = store.record_run(
+                routine,
+                run_id=run_id,
+                started_at=started,
+                ended_at=ended,
+                deadline_s=self.settings.deadline_s,
+                prompt=prompt,
+                source_sha256=source_sha256,
+                result_text=result_text,
+                output_dir=str(out_dir),
+                output_sha256=output_sha256,
+            )
+        except StoreError as exc:
+            raise ApiError("conflict", str(exc)) from exc
+        return {"run": history.detail(run, self.runs_dir), "created": True}
+
     def op_list_runs(self, params: dict[str, Any]) -> dict[str, Any]:
         routine_id = params.get("routine_id")
         limit = params.get("limit", 30)
@@ -637,6 +705,23 @@ class Service(history.HistoryApi):
             raise ApiError("conflict", str(exc)) from exc
         self.wake.set()
         return {"run": run.to_dict()}
+
+
+def _session_times(params: dict[str, Any]) -> tuple[str, str]:
+    """When a recorded session started and ended, as the store writes times."""
+    times = []
+    for key in ("started_at", "ended_at"):
+        try:
+            instant = parse_utc(params[key])
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ApiError("bad_request", f"{key} must be an ISO 8601 time") from exc
+        if instant.tzinfo is None:
+            raise ApiError("bad_request", f"{key} must name its time zone")
+        times.append(instant.astimezone(dt.UTC))
+    if times[1] < times[0]:
+        raise ApiError("bad_request", "ended_at is before started_at")
+    started, ended = (t.isoformat(timespec="milliseconds").replace("+00:00", "Z") for t in times)
+    return started, ended
 
 
 def running_code(folder: Path) -> tuple[str | None, bool | None]:

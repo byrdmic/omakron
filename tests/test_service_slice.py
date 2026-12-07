@@ -472,6 +472,59 @@ def test_status_and_runs_listing(service: ServiceHarness):
 
 
 @pytest.mark.slow
+def test_record_run_keeps_a_session_run_by_hand(service: ServiceHarness, tmp_path):
+    folder = tmp_path / "skills" / "talk"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: talk\n---\nThe prompt in the file.\n")
+    defaults = service.request("editor_defaults")
+    params = {"source": str(folder), "cwd": defaults["cwd"], "model": defaults["model"]}
+    routine = service.request("create_routine", params)["routine"]
+    session = str(uuid.uuid4())
+    record = {
+        "routine_id": routine["id"],
+        "run_id": session,
+        "started_at": "2026-12-07T15:00:00-05:00",
+        "ended_at": "2026-12-07T20:01:30Z",
+        "result_text": "## Decided\n- Stairs: real ones.",
+    }
+    first = service.request("record_run", record)
+    run = first["run"]
+    assert first["created"] is True and run["id"] == session
+    assert (run["status"], run["trigger"]) == ("succeeded", "interactive")
+    assert (run["started_at"], run["duration_s"]) == ("2026-12-07T20:00:00.000Z", 90.0)
+    assert run["routine_snapshot"]["prompt"] == "The prompt in the file."
+    assert run["result_text"] == record["result_text"]
+    assert (Path(run["folder"]) / "result.md").read_text() == record["result_text"]
+    assert service.get_run(session)["result_text"] == record["result_text"]
+
+    dashboard = service.request("dashboard")
+    assert dashboard["recent"][0]["id"] == session and dashboard["active_runs"] == []
+    latest = {r["id"]: r["latest_run"] for r in dashboard["routines"]}[routine["id"]]
+    assert latest["id"] == session
+    assert service.launches() == [], "nothing is queued or launched"
+
+    again = service.request("record_run", dict(record, result_text="Something else."))
+    assert again["created"] is False and again["run"]["result_text"] == record["result_text"]
+    assert len(service.request("list_runs")["runs"]) == 1
+
+    real = service.wait_run(service.run_now()["run"]["id"])
+    with pytest.raises(ServiceError, match="different run"):
+        service.request("record_run", dict(record, run_id=real["id"]))
+    assert service.get_run(real["id"])["result_text"] == real["result_text"]
+    for change, problem in (
+        ({"run_id": "../elsewhere"}, "UUID"),
+        ({"run_id": 5}, "UUID"),
+        ({"started_at": "yesterday"}, "started_at"),
+        ({"ended_at": "2026-12-07T20:01:30"}, "time zone"),
+        ({"ended_at": "2026-12-07T19:00:00Z"}, "before started_at"),
+        ({"result_text": None}, "result_text"),
+    ):
+        with pytest.raises(ServiceError, match=problem):
+            service.request("record_run", {**record, "run_id": str(uuid.uuid4()), **change})
+    assert len(service.request("list_runs")["runs"]) == 2
+
+
+@pytest.mark.slow
 def test_a_skill_folder_routine_reads_skill_md_at_every_launch(service: ServiceHarness, tmp_path):
     folder = tmp_path / "skills" / "notes"
     folder.mkdir(parents=True)

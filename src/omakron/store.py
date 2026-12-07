@@ -709,6 +709,55 @@ class Store:
             )
         return self.get_run(run_id), True
 
+    def record_run(
+        self,
+        routine: Routine,
+        *,
+        run_id: str,
+        started_at: str,
+        ended_at: str,
+        deadline_s: float,
+        prompt: str,
+        source_sha256: str | None,
+        result_text: str,
+        output_dir: str,
+        output_sha256: str,
+    ) -> Run:
+        """Add a run that has already ended: a session a person ran by hand in Claude Code.
+
+        The row is written succeeded, so it is never queued and no worker claims
+        it. ``run_id`` is the id of the Claude session, as it is for every run.
+        """
+        snapshot = routine.snapshot()
+        snapshot["prompt"] = prompt
+        if source_sha256 is not None:
+            snapshot["source_sha256"] = source_sha256
+        with self._tx():
+            try:
+                self.conn.execute(
+                    "INSERT INTO runs (id, routine_id, routine_revision, trigger,"
+                    " routine_snapshot, status, enqueued_at, started_at, ended_at, deadline_s,"
+                    " requested_model, result_text, output_dir, output_sha256)"
+                    " VALUES (?, ?, ?, 'interactive', ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        routine.id,
+                        routine.revision,
+                        json.dumps(snapshot, sort_keys=True),
+                        started_at,
+                        started_at,
+                        ended_at,
+                        deadline_s,
+                        routine.model,
+                        result_text[:MAX_RESULT_TEXT_CHARS],
+                        output_dir,
+                        output_sha256,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise StoreError(f"run {run_id} already exists") from exc
+        return self.get_run(run_id)
+
     def expire_queue(self, now: str) -> None:
         """Skip queued runs that have waited longer than ``queue_max_wait_s``."""
         reason = f"waited longer than the {self.queue_max_wait_s:g} s limit (queue_max_wait_s)"
